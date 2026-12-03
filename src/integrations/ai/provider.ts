@@ -1,6 +1,6 @@
 // OpenAI-compatible chat client (Ollama, Gemini's OpenAI endpoint, or any compatible server).
 // AI is optional and always user-triggered; model output is untrusted text, never instructions.
-import { GEMINI_BASE_URL, GEMINI_DEFAULT_MODEL } from '../../domain/aiModels';
+import { GEMINI_BASE_URL, GEMINI_DEFAULT_MODEL, GEMINI_NATIVE_URL, isGeminiUrl } from '../../domain/aiModels';
 import type { AiSettings } from '../../storage/integrations';
 
 export const AI_PRESETS = {
@@ -21,6 +21,12 @@ export type AiErrorCode =
   | 'unreachable'
   | 'timeout'
   | 'unauthorized'
+  | 'key-invalid'
+  | 'key-restricted'
+  | 'api-disabled'
+  | 'project-denied'
+  | 'region'
+  | 'origin-blocked'
   | 'not-found'
   | 'rate-limited'
   | 'server'
@@ -53,9 +59,57 @@ export interface ChatResult {
   usage: { input: number; output: number; reported: boolean };
 }
 
+/**
+ * Keys and model ids are ASCII. Persian/Arabic digits (typed with a Persian keyboard), zero-width marks and spaces
+ * from copy/paste would make Google reject an otherwise valid key, so they are normalized before use and on save.
+ */
+export function asciiToken(v: string): string {
+  return v
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\s\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '');
+}
+
+/** Settings with key/model cleaned and no trailing slash on the base URL. */
+export function cleanAi<T extends Pick<AiSettings, 'baseUrl' | 'model' | 'apiKey'>>(s: T): T {
+  return { ...s, baseUrl: s.baseUrl.trim().replace(/\/+$/, ''), model: asciiToken(s.model).replace(/^models\//, ''), apiKey: asciiToken(s.apiKey) };
+}
+
+/** Reads the error body of OpenAI-style, Google-style and array-wrapped ([{error}]) responses. */
+export function errorText(status: number, data: unknown, statusText = ''): string {
+  const body = Array.isArray(data) ? data[0] : data;
+  const err = (body as Record<string, unknown> | null)?.error;
+  const e = typeof err === 'object' && err ? (err as Record<string, unknown>) : {};
+  const msg = typeof err === 'string' ? err : String(e.message ?? '');
+  const reasons = Array.isArray(e.details)
+    ? (e.details as Record<string, unknown>[]).map((d) => d?.reason).filter((r): r is string => typeof r === 'string')
+    : [];
+  return [`HTTP ${status}`, typeof e.status === 'string' ? e.status : '', ...reasons, msg || statusText].filter(Boolean).join(' · ').slice(0, 400);
+}
+
+const LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/;
+
+/** Maps a failed HTTP response to a specific error, so the owner sees what to fix instead of a generic refusal. */
+export function httpError(status: number, detail: string, baseUrl: string): AiError {
+  const d = detail.toLowerCase();
+  if (/api_key_invalid|api key not valid|valid api key|api key expired|invalid api key|incorrect api key/.test(d)) return new AiError('key-invalid', detail);
+  if (/reported as leaked/.test(d)) return new AiError('key-invalid', detail);
+  if (/location is not supported|user location|unsupported_country|not available in your (country|region)/.test(d)) return new AiError('region', detail);
+  if (/service_disabled|has not been used in project|is disabled|accessnotconfigured/.test(d)) return new AiError('api-disabled', detail);
+  if (/api_key_service_blocked|api_key_http_referrer_blocked|api_key_ip_address_blocked|api_key_android_app_blocked|requests to this api|are blocked/.test(d))
+    return new AiError('key-restricted', detail);
+  if (/denied access|consumer_suspended|has been suspended/.test(d)) return new AiError('project-denied', detail);
+  if (status === 403 && LOCAL.test(baseUrl)) return new AiError('origin-blocked', detail);
+  if (status === 401 || status === 403) return new AiError('unauthorized', detail);
+  if (status === 404) return new AiError('not-found', detail);
+  if (status === 429) return new AiError('rate-limited', detail);
+  return new AiError('server', detail);
+}
+
 const TIMEOUT_MS = 120_000; // local models can be slow on CPU
 
-export async function chat(settings: AiSettings, req: ChatRequest, fetcher: typeof fetch = fetch): Promise<ChatResult> {
+export async function chat(raw: AiSettings, req: ChatRequest, fetcher: typeof fetch = fetch): Promise<ChatResult> {
+  const settings = cleanAi(raw);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(new AiError('timeout')), TIMEOUT_MS);
   const onAbort = () => ctl.abort(new AiError('canceled'));
@@ -94,13 +148,7 @@ export async function chat(settings: AiSettings, req: ChatRequest, fetcher: type
     req.signal?.removeEventListener('abort', onAbort);
   }
   const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!res.ok) {
-    const detail = String(((data?.error as Record<string, unknown> | undefined)?.message ?? data?.error ?? '') || res.statusText).slice(0, 300);
-    if (res.status === 401 || res.status === 403) throw new AiError('unauthorized', detail);
-    if (res.status === 404) throw new AiError('not-found', detail);
-    if (res.status === 429) throw new AiError('rate-limited', detail);
-    throw new AiError('server', `${res.status} ${detail}`);
-  }
+  if (!res.ok) throw httpError(res.status, errorText(res.status, data, res.statusText), settings.baseUrl);
   const choice = (data?.choices as Record<string, unknown>[] | undefined)?.[0];
   const text = (choice?.message as Record<string, unknown> | undefined)?.content;
   if (typeof text !== 'string') throw new AiError('bad-output', 'no message content');
@@ -116,24 +164,45 @@ export async function chat(settings: AiSettings, req: ChatRequest, fetcher: type
   };
 }
 
-/** Lists model ids the server offers (GET /models). Used by the connection test. */
-export async function listModels(settings: AiSettings, fetcher: typeof fetch = fetch): Promise<string[]> {
+/**
+ * Lists model ids the server offers. Gemini uses Google's native list (it says which models can generate text and
+ * includes the "-latest" aliases); everything else uses the OpenAI-style GET /models.
+ */
+export async function listModels(raw: AiSettings, fetcher: typeof fetch = fetch): Promise<string[]> {
+  const settings = cleanAi(raw);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 15_000);
+  const gemini = isGeminiUrl(settings.baseUrl);
+  const url = gemini ? `${GEMINI_NATIVE_URL}/models?pageSize=1000` : `${settings.baseUrl}/models`;
+  const headers: Record<string, string> = !settings.apiKey ? {} : gemini ? { 'x-goog-api-key': settings.apiKey } : { Authorization: `Bearer ${settings.apiKey}` };
+  let res: Response;
   try {
-    const res = await fetcher(`${settings.baseUrl}/models`, {
-      headers: settings.apiKey ? { Authorization: `Bearer ${settings.apiKey}` } : {},
-      signal: ctl.signal,
-    });
-    if (res.status === 401 || res.status === 403) throw new AiError('unauthorized');
-    if (!res.ok) throw new AiError('server', String(res.status));
-    const data = (await res.json()) as { data?: { id?: unknown }[] };
-    return (data.data ?? []).map((m) => (typeof m.id === 'string' ? m.id.replace(/^models\//, '') : '')).filter(Boolean);
+    res = await fetcher(url, { headers, signal: ctl.signal });
   } catch (e) {
-    if (e instanceof AiError) throw e;
     throw new AiError(ctl.signal.aborted ? 'timeout' : 'unreachable', e instanceof Error ? e.message : String(e));
   } finally {
     clearTimeout(timer);
+  }
+  const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok) throw httpError(res.status, errorText(res.status, data, res.statusText), settings.baseUrl);
+  if (gemini && Array.isArray(data?.models)) {
+    return (data.models as { name?: unknown; supportedGenerationMethods?: unknown }[])
+      .filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
+      .filter(Boolean);
+  }
+  const list = (data?.data ?? data?.models ?? []) as { id?: unknown; name?: unknown }[];
+  return list.map((m) => String(m.id ?? m.name ?? '').replace(/^models\//, '')).filter(Boolean);
+}
+
+/** One tiny request with the chosen model, so the test proves generation works, not only the model list. */
+export async function probeModel(raw: AiSettings, fetcher: typeof fetch = fetch): Promise<void> {
+  try {
+    await chat(raw, { system: 'Reply with OK.', user: 'ping', maxTokens: 16, temperature: 0 }, fetcher);
+  } catch (e) {
+    // An empty answer (thinking models can spend 16 tokens thinking) still proves the key and model work.
+    if (e instanceof AiError && e.code === 'bad-output') return;
+    throw e;
   }
 }
 

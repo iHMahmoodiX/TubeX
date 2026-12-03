@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.7 — 2026-12-03 — Gemini key test shows the real reason, model list from your key
+- "Test connection" no longer says only "the service refused the key ... for Ollama set OLLAMA_ORIGINS". It shows the HTTP status, Google's status/reason and message, and a specific fix: invalid or leaked key, key restricted to other APIs (e.g. a YouTube-only key), Gemini API disabled in the key's project, project denied by Google, location not supported. OLLAMA_ORIGINS is mentioned only for a local server. (Before, the model-list call dropped Google's message, and array-wrapped error bodies from the OpenAI endpoint were not read.)
+- The test now also sends one tiny request with the chosen model, so "connected" means generation works, not only the model list.
+- Model list from the provider: "Fetch models" (and automatically once a key is saved) lists the models your key can use, newest first, grouped as "always newest" aliases (gemini-flash-latest and any -latest ids Google returns), stable, preview and special purpose. Gemini uses Google's native list with the key in x-goog-api-key; Ollama/OpenAI-compatible use GET /models. If the saved model is not offered, the newest stable Flash is picked (save to keep).
+- Key and model are cleaned before use and on save: Persian/Arabic digits become ASCII, spaces and invisible marks from copy/paste are removed.
+
 ## 0.6.6 — 2026-11-19 — Ask Studio fixes from the first live test
 - Page method now reads the answer from the whole Ask Studio side panel, including text inside Studio's shadow DOM and tables, skips the shortened question bubble, and no longer waits forever for a spinner. (Studio answered but TubeX timed out.)
 - "TubeX questions" inside Studio's own Ask Studio panel: a button above the question box opens the ready-made questions (this video's first on a video page); one click types and sends it in Ask Studio. Can be hidden in Settings → Ask Studio.
