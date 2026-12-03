@@ -5,12 +5,21 @@
 // Status: Inferred. The owner's own /models list (connection test) is the authority for what his key can use.
 
 export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+/** Google's native API (same host): its model list says which models generate text and includes "-latest" aliases. */
+export const GEMINI_NATIVE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+
+/**
+ * Aliases Google hot-swaps to the newest release of a model line (2 weeks' email notice before a change).
+ * gemini-flash-latest is documented on ai.google.dev/gemini-api/docs/models (checked 2026-12-03); the others are
+ * offered only when the owner's own model list contains them.
+ */
+export const GEMINI_LATEST_DOCUMENTED = 'gemini-flash-latest';
 
 /** Default for new Gemini setups: low cost, JSON and image input (Inferred). */
 export const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 
 /** Preference order when choosing a replacement from the owner's /models list. */
-export const GEMINI_PREFERRED = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash-lite'] as const;
+export const GEMINI_PREFERRED = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'] as const;
 
 export interface ModelRetirement {
   /** YYYY-MM-DD when Google reroutes or shuts the model down. */
@@ -67,4 +76,54 @@ export function suggestGeminiModel(current: string, available: readonly string[]
   for (const want of [target, ...GEMINI_PREFERRED]) if (want && stable.includes(want)) return want;
   const flash = stable.find((m) => /^gemini-\d+(?:\.\d+)?-flash(?:-lite)?$/.test(m) && !GEMINI_RETIREMENTS[m]);
   return flash ?? target ?? GEMINI_DEFAULT_MODEL;
+}
+
+const isAlias = (m: string) => /-latest$/.test(m);
+const isPreview = (m: string) => /preview|exp/i.test(m);
+/** Special-purpose models that cannot write titles/descriptions (speech, images, embeddings, live audio...). */
+const isSpecial = (m: string) => /tts|image|embedding|live|audio|transcribe|robotics|deep-research|antigravity|aqa|imagen|veo|lyria|computer-use|nano-banana/i.test(m);
+
+/** Version number in an id like gemini-3.5-flash-lite (3.5), gemma-3-27b (3); 0 when there is none. */
+export function modelVersion(m: string): number {
+  const v = m.match(/^[a-z]+-(\d+(?:\.\d+)?)/i);
+  return v ? Number(v[1]) : 0;
+}
+
+const TIER: Record<string, number> = { pro: 0, flash: 1, 'flash-lite': 2 };
+function tier(m: string): number {
+  const t = m.match(/-(pro|flash-lite|flash)(?:-|$)/)?.[1];
+  return t ? (TIER[t] ?? 3) : 3;
+}
+
+export interface ModelGroups {
+  /** "-latest" aliases: always the newest release of a line. */
+  aliases: string[];
+  /** Stable text models, newest version first. */
+  stable: string[];
+  /** Preview/experimental text models, newest first. */
+  preview: string[];
+  /** Everything else (speech, images, embeddings...), kept so nothing is hidden. */
+  other: string[];
+}
+
+/** Groups and orders a model list, newest first. Works for any provider; Gemini gets the documented alias added. */
+export function groupModels(ids: readonly string[], gemini = false): ModelGroups {
+  const uniq = [...new Set(ids.map((m) => m.replace(/^models\//, '')).filter(Boolean))];
+  const byNewest = (a: string, b: string) => modelVersion(b) - modelVersion(a) || tier(a) - tier(b) || a.localeCompare(b);
+  const aliases = uniq.filter(isAlias);
+  if (gemini && uniq.length && !aliases.includes(GEMINI_LATEST_DOCUMENTED)) aliases.unshift(GEMINI_LATEST_DOCUMENTED);
+  const rest = uniq.filter((m) => !isAlias(m));
+  return {
+    aliases: aliases.sort((a, b) => tier(a) - tier(b) || a.localeCompare(b)),
+    stable: rest.filter((m) => !isPreview(m) && !isSpecial(m)).sort(byNewest),
+    preview: rest.filter((m) => isPreview(m) && !isSpecial(m)).sort(byNewest),
+    other: rest.filter(isSpecial).sort(byNewest),
+  };
+}
+
+/** The newest stable text model in a list (Flash before Pro within a version: cheaper, faster, generous free tier). */
+export function newestModel(ids: readonly string[]): string | null {
+  const g = groupModels(ids);
+  const flash = g.stable.find((m) => /-flash(?:-lite)?(?:-\d{3})?$/.test(m) && !GEMINI_RETIREMENTS[geminiFamily(m)]);
+  return flash ?? g.stable[0] ?? g.preview[0] ?? null;
 }

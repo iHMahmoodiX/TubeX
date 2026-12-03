@@ -5,8 +5,8 @@ import { Icon, type IconName } from '../../components/icons';
 import { Avatar, Button, Card, ConfirmButton, Field, Meter, Notice, Switch } from '../../components/ui';
 import { useToast } from '../../components/toasts';
 import { useI18n } from '../../i18n';
-import { AI_PRESETS, AiError, listModels, presetOf, type AiPreset } from '../../integrations/ai/provider';
-import { geminiModelNotice, isGeminiUrl, suggestGeminiModel } from '../../domain/aiModels';
+import { AI_PRESETS, AiError, cleanAi, listModels, presetOf, probeModel, type AiPreset } from '../../integrations/ai/provider';
+import { geminiModelNotice, groupModels, isGeminiUrl, newestModel, suggestGeminiModel } from '../../domain/aiModels';
 import { YT_BASE } from '../../integrations/youtube/client';
 import { videoCategories } from '../../integrations/youtube/api';
 import { hasOrigin, originPattern, requestOrigin } from '../../platform/permissions';
@@ -106,9 +106,13 @@ function AiSection() {
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [ok, setOk] = useState<string | null>(null);
-  const [suggested, setSuggested] = useState<string | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [autoPicked, setAutoPicked] = useState<{ model: string; to: string } | null>(null);
   const notice = geminiModelNotice(ai.baseUrl, ai.model);
-  const replacement = notice ? suggestGeminiModel(ai.model, models) : suggested && suggested !== ai.model ? suggested : null;
+  const replacement = notice ? suggestGeminiModel(ai.model, models) : null;
+  const gemini = isGeminiUrl(ai.baseUrl);
+  const groups = groupModels(models, gemini);
+  const known = [...groups.aliases, ...groups.stable, ...groups.preview, ...groups.other];
 
   useEffect(() => {
     if (saved.loaded) setAi(saved.ai);
@@ -119,20 +123,67 @@ function AiSection() {
 
   const preset = presetOf(ai);
   const choosePreset = (p: AiPreset) => {
+    setModels([]);
+    setAutoPicked(null);
     if (p === 'custom') return setAi({ ...ai, baseUrl: preset === 'custom' ? ai.baseUrl : '' });
     setAi({ ...ai, baseUrl: AI_PRESETS[p].baseUrl, model: AI_PRESETS[p].model });
   };
   const validUrl = !!originPattern(ai.baseUrl);
-  const dirty = JSON.stringify(ai) !== JSON.stringify(saved.ai);
+  const dirty = JSON.stringify(cleanAi(ai)) !== JSON.stringify(saved.ai);
+
+  /** Loads the model list; when the current model is not offered, switches the form to the newest one. */
+  const loadModels = async (current: AiSettings): Promise<{ next: AiSettings; count: number }> => {
+    const ids = await listModels(current);
+    setModels(ids);
+    const g = groupModels(ids, isGeminiUrl(current.baseUrl));
+    const all = [...g.aliases, ...g.stable, ...g.preview, ...g.other];
+    const model = cleanAi(current).model;
+    if (all.length && !all.includes(model)) {
+      const to = newestModel(ids);
+      if (to) {
+        setAutoPicked({ model, to });
+        const next = { ...current, model: to };
+        setAi(next);
+        return { next, count: all.length };
+      }
+    }
+    return { next: current, count: all.length };
+  };
+
+  // Once the key is saved and the host allowed, show the list without a click (no permission prompt needed).
+  useEffect(() => {
+    if (!saved.loaded || !granted || !saved.ai.baseUrl || (presetOf(saved.ai) !== 'ollama' && !saved.ai.apiKey) || models.length) return;
+    void listModels(saved.ai)
+      .then(setModels)
+      .catch(() => undefined);
+  }, [saved.loaded, granted, saved.ai.baseUrl, saved.ai.apiKey]);
 
   const save = async () => {
     setError(null);
     setOk(null);
+    const clean = cleanAi(ai);
     // Permission first: the browser only shows its prompt during the click.
-    const allowed = ai.enabled && validUrl ? await requestOrigin(ai.baseUrl) : true;
-    setGranted(validUrl ? await hasOrigin(ai.baseUrl) : false);
-    await saveIntegrations({ ...saved, ai });
+    const allowed = ai.enabled && validUrl ? await requestOrigin(clean.baseUrl) : true;
+    setGranted(validUrl ? await hasOrigin(clean.baseUrl) : false);
+    setAi(clean);
+    setAutoPicked(null);
+    await saveIntegrations({ ...saved, ai: clean });
     toast(allowed ? t('conn.saved') : t('conn.savedNoPermission'));
+  };
+
+  const fetchModels = async () => {
+    setError(null);
+    setOk(null);
+    setFetching(true);
+    try {
+      if (!(await requestOrigin(ai.baseUrl))) throw new AiError('permission');
+      setGranted(true);
+      await loadModels(ai);
+    } catch (e) {
+      setError(e);
+    } finally {
+      setFetching(false);
+    }
   };
 
   const test = async () => {
@@ -142,10 +193,9 @@ function AiSection() {
     try {
       if (!(await requestOrigin(ai.baseUrl))) throw new AiError('permission');
       setGranted(true);
-      const ids = await listModels(ai);
-      setModels(ids);
-      setOk(ids.includes(ai.model) || ids.length === 0 ? t('conn.aiOk', { n: ids.length }) : t('conn.aiModelMissing', { model: ai.model, n: ids.length }));
-      if (isGeminiUrl(ai.baseUrl) && ids.length && !ids.includes(ai.model)) setSuggested(suggestGeminiModel(ai.model, ids));
+      const { next, count } = await loadModels(ai);
+      await probeModel(next);
+      setOk(t('conn.aiOkModel', { n: count, model: cleanAi(next).model }));
     } catch (e) {
       setError(e);
     } finally {
@@ -203,16 +253,61 @@ function AiSection() {
         </Field>
         <Field label={t('conn.model')}>
           {({ id }) => (
-            <>
-              <input id={id} className="input ltr" dir="ltr" list={`${id}-models`} spellCheck={false} value={ai.model} onChange={(e) => setAi({ ...ai, model: e.target.value.trim() })} />
-              <datalist id={`${id}-models`}>
-                {models.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-            </>
+            <input
+              id={id}
+              className="input ltr"
+              dir="ltr"
+              spellCheck={false}
+              data-testid="ai-model-input"
+              value={ai.model}
+              onChange={(e) => {
+                setAutoPicked(null);
+                setAi({ ...ai, model: e.target.value.trim() });
+              }}
+            />
           )}
         </Field>
+      </div>
+      <div className="stack-s" data-testid="ai-models">
+        <div className="row">
+          {known.length > 0 && (
+            <select
+              className="input ltr"
+              dir="ltr"
+              aria-label={t('conn.modelsPick')}
+              data-testid="ai-model-select"
+              style={{ maxWidth: 360 }}
+              value={known.includes(ai.model) ? ai.model : ''}
+              onChange={(e) => {
+                setAutoPicked(null);
+                if (e.target.value) setAi({ ...ai, model: e.target.value });
+              }}
+            >
+              <option value="">{t('conn.modelsPick')}</option>
+              {(['aliases', 'stable', 'preview', 'other'] as const).map((k) =>
+                groups[k].length ? (
+                  <optgroup key={k} label={t(`conn.modelsGroup.${k}`)}>
+                    {groups[k].map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null,
+              )}
+            </select>
+          )}
+          <Button size="s" onClick={() => void fetchModels()} disabled={!validUrl || fetching} data-testid="ai-models-fetch">
+            {fetching ? t('conn.modelsFetching') : t('conn.modelsFetch')}
+          </Button>
+          {known.length > 0 && <span className="xsmall muted">{t('conn.modelsCount', { n: known.length })}</span>}
+        </div>
+        {groups.aliases.length > 0 && <p className="xsmall faint">{t('conn.aliasHelp')}</p>}
+        {autoPicked && (
+          <Notice tone="info">
+            <span data-testid="ai-model-auto">{t('conn.modelAuto', autoPicked)}</span>
+          </Notice>
+        )}
       </div>
       <Field label={`${t('conn.apiKey')} ${preset === 'ollama' ? `(${t('common.optional')})` : ''}`} help={t('conn.keyStorage')}>
         {({ id, describedBy }) => <SecretInput id={id} describedBy={describedBy} value={ai.apiKey} onChange={(v) => setAi({ ...ai, apiKey: v })} />}

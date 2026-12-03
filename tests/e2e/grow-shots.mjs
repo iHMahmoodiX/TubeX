@@ -71,7 +71,13 @@ await ctx.route('https://www.googleapis.com/**', (r) => r.fulfill({ contentType:
 await ctx.route('https://youtubeanalytics.googleapis.com/**', (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify(api(r.request().url())) }));
 const AI_APARAT = { title: 'آموزش Auto Layout فیگما از صفر تا حرفه‌ای', description: 'در این ویدیو Auto Layout فیگما را قدم‌به‌قدم یاد می‌گیرید و طراحی ریسپانسیو می‌سازید.\n\nفصل‌ها:\n00:00 مقدمه\n01:20 شروع\n05:40 جمع‌بندی\n\nhttps://figmafa.ir\nکانال ما را در آپارات دنبال کنید.', tags: ['آموزش فیگما', 'اتولیوت فیگما', 'figma', 'طراحی رابط کاربری', 'آموزش ui'], category: 'آموزشی', why: 'عنوان با عبارت جست‌وجوی فارسی شروع می‌شود و لینک‌های یوتیوب حذف شدند.' };
 const AI_BLOG = { title: 'آموزش Auto Layout در فیگما؛ راهنمای کاربردی', slug: 'figma-auto-layout-guide', metaDescription: 'آموزش Auto Layout در فیگما: فعال کردن، تنظیم فاصله و پدینگ، ریسپانسیو کردن کامپوننت‌ها و اشتباهات رایج، همراه با ویدیوی آموزشی کامل.', focusKeyword: 'Auto Layout در فیگما', excerpt: 'Auto Layout را در فیگما قدم‌به‌قدم یاد بگیرید.', category: 'فیگما', tags: ['فیگما', 'Auto Layout', 'آموزش UI'], intro: ['طراحی دکمه‌ها و کارت‌هایی که با تغییر متن به‌هم می‌ریزند، وقت زیادی می‌گیرد.', 'Auto Layout در فیگما این مشکل را حل می‌کند.'], sections: [{ heading: 'Auto Layout در فیگما چیست؟', summary: 'قابلیتی برای چیدمان خودکار لایه‌ها.', paragraphs: ['با Auto Layout فاصله‌ها و اندازه‌ها خودکار تنظیم می‌شوند.'] }, { heading: 'چگونه Auto Layout را فعال کنیم؟', summary: 'با Shift+A.', paragraphs: ['لایه‌ها را انتخاب کنید.'], steps: ['لایه‌ها را انتخاب کنید', 'Shift+A را بزنید', 'فاصله را تنظیم کنید'] }, { heading: 'اشتباهات رایج', paragraphs: ['استفادهٔ نادرست از Fixed.'], bullets: ['Fixed به‌جای Hug', 'پدینگ ناهماهنگ'] }], faq: [{ q: 'Auto Layout در نسخهٔ رایگان هست؟', a: 'بله، در همهٔ پلن‌ها هست.' }], checklist: ['Hug برای متن', 'فاصلهٔ یکسان'], ctaText: 'برای یادگیری کامل، دورهٔ UI Design Plus را ببینید.' };
+let aiDeny = false;
 await ctx.route('https://generativelanguage.googleapis.com/**', (r) => {
+  if (aiDeny) return r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify([{ error: { code: 403, status: 'PERMISSION_DENIED', message: 'Requests to this API generativelanguage.googleapis.com method google.ai.generativelanguage.v1beta.ModelService.ListModels are blocked.', details: [{ reason: 'API_KEY_SERVICE_BLOCKED' }] } }]) });
+  if (r.request().url().includes('/v1beta/models')) {
+    const names = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.1-pro-preview', 'gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-3.8-flash-tts'];
+    return r.fulfill({ contentType: 'application/json', body: JSON.stringify({ models: names.map((n) => ({ name: `models/${n}`, supportedGenerationMethods: ['generateContent'] })) }) });
+  }
   const body = r.request().postData() ?? '';
   const out = body.includes('Aparat (the Iranian') ? AI_APARAT : AI_BLOG;
   r.fulfill({ contentType: 'application/json', body: JSON.stringify({ model: 'gemini-3.5-flash-lite', choices: [{ message: { role: 'assistant', content: JSON.stringify(out) } }], usage: { prompt_tokens: 10, completion_tokens: 10 } }) });
@@ -172,10 +178,17 @@ for (const r of routes) {
     await p.locator('[data-testid="outliers"] input').fill('آموزش فیگما');
     await p.locator('[data-testid="outl-run"]').click();
     await p.waitForTimeout(2000);
-  } else if (r === 'settings-ai') {
+  } else if (r === 'settings-ai' || r === 'settings-ai-test' || r === 'settings-ai-denied') {
+    aiDeny = r === 'settings-ai-denied';
+    if (r !== 'settings-ai') await p.setViewportSize({ width, height: 2000 });
     await p.goto(`chrome-extension://${id}/workspace.html#settings/set-connections`);
     await p.waitForTimeout(1500);
     await p.locator('[data-testid="ai-settings"]').scrollIntoViewIfNeeded();
+    if (r !== 'settings-ai') {
+      await p.locator('[data-testid="ai-settings"] button', { hasText: /Test connection|آزمون اتصال/ }).click();
+      await p.waitForTimeout(1500);
+      await p.locator('[data-testid="ai-settings"]').screenshot({ path: join(outDir, `grow-${r}-card-${lang}-${theme}-${width}.png`) });
+    }
   } else {
     await p.goto(`chrome-extension://${id}/workspace.html#${r}`);
     await p.waitForTimeout(2500);
